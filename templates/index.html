@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Smart Bins - Casablanca</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  body { margin: 0; font-family: Segoe UI, Arial, sans-serif; display: flex; height: 100vh; }
+  #map { flex: 1; }
+  #panel { width: 340px; padding: 16px; overflow-y: auto; background: #f7f7f5; border-left: 1px solid #ddd; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: #666; font-size: 13px; }
+  button { width: 100%; padding: 10px; margin: 6px 0; font-size: 15px; border: 0;
+           border-radius: 8px; cursor: pointer; background: #1d6fd1; color: white; }
+  button.secondary { background: #2e7d32; }
+  button:disabled { background: #aaa; cursor: default; }
+  .row { display: flex; gap: 8px; }
+  .row button { background: #555; }
+  .row button.danger { background: #c62828; }
+  .box { background: white; border: 1px solid #ddd; border-radius: 8px; padding: 10px; margin: 10px 0; }
+  .big { font-size: 22px; font-weight: 600; }
+  #pausedTag { display: none; color: #c62828; font-weight: 600; font-size: 14px; }
+  select, input { width: 100%; padding: 6px; box-sizing: border-box; margin-top: 3px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+  th, td { padding: 3px 2px; text-align: center; border-bottom: 1px solid #eee; }
+  .legend span { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .legend div { margin: 3px 0; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>Smart Bins</h1>
+  <div class="muted">Collecte intelligente des poubelles - Casablanca</div>
+
+  <div class="box">
+    <div class="muted">Heure de la ville simulee</div>
+    <div class="big" id="clock">-</div>
+    <div id="pausedTag">EN PAUSE</div>
+    <div id="counts" class="muted"></div>
+  </div>
+
+  <div class="row">
+    <button id="btnPause" onclick="togglePause()">Pause</button>
+    <button class="danger" onclick="resetCity()">Reinitialiser</button>
+  </div>
+
+  <div class="box">
+    <div><b>Camion :</b> <span id="truckName">-</span></div>
+    <div id="truckInfo" class="muted" style="margin-bottom:8px"></div>
+    <div class="row" style="gap:10px">
+      <div style="flex:1">
+        <label class="muted">Nombre de camions</label>
+        <select id="numTrucks"><option value="auto">Auto (ideal)</option></select>
+      </div>
+      <div style="flex:1">
+        <label class="muted">Gasoil (MAD/L)</label>
+        <input id="fuelPrice" type="number" step="0.01" value="16.76">
+      </div>
+    </div>
+  </div>
+
+  <button id="btnRoute" onclick="computeRoute()">1. Calculer le meilleur trajet</button>
+  <button id="btnCollect" class="secondary" onclick="collect()" disabled>2. Envoyer les camions (vider)</button>
+
+  <div class="box" id="result"><span class="muted">Aucun trajet calcule.</span></div>
+
+  <div class="box legend">
+    <div><span style="background:#2e7d32"></span>OK</div>
+    <div><span style="background:#f9a825"></span>Bientot pleine (prediction)</div>
+    <div><span style="background:#e53935"></span>Pleine (&ge; seuil)</div>
+    <div><span style="background:#6a1b1a"></span>Deborde (100 %)</div>
+    <div><span style="background:#9e9e9e"></span>Capteur hors ligne</div>
+    <div><span style="background:#1d1d1d"></span>Depot des camions</div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([33.581, -7.627], 15);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+const markers = {};
+let depotMarker = null;
+let routeLayer = L.layerGroup().addTo(map);
+const truckColors = ['#1d6fd1', '#8e24aa', '#ef6c00', '#00897b', '#5d4037'];
+
+function colorFor(b) {
+  if (b.status === 'offline') return '#9e9e9e';
+  if (b.fill >= 100) return '#6a1b1a';
+  if (b.status === 'full') return '#e53935';
+  if (b.status === 'soon') return '#f9a825';
+  return '#2e7d32';
+}
+
+// ---------- the poubelles on the map (every 1.5 s) ----------
+async function refresh() {
+  try {
+    const data = await (await fetch('/api/bins')).json();
+    const h = data.hour;
+    document.getElementById('pausedTag').style.display = data.paused ? 'block' : 'none';
+    document.getElementById('btnPause').textContent = data.paused ? 'Reprendre' : 'Pause';
+    document.getElementById('clock').textContent =
+      'Jour ' + (Math.floor(h / 24) + 1) + ', ' + String(h % 24).padStart(2, '0') + 'h00';
+    const full = data.bins.filter(b => b.status === 'full').length;
+    const soon = data.bins.filter(b => b.status === 'soon').length;
+    const off = data.bins.filter(b => b.status === 'offline').length;
+    document.getElementById('counts').textContent =
+      data.bins.length + ' poubelles | ' + full + ' pleines | ' + soon + ' bientot | ' + off + ' hors ligne';
+
+    if (!depotMarker) {
+      depotMarker = L.circleMarker(data.depot, {radius: 11, color: '#000', fillColor: '#1d1d1d', fillOpacity: 1})
+        .addTo(map).bindTooltip('Depot des camions');
+    }
+    for (const b of data.bins) {
+      const style = {radius: 8, color: '#fff', weight: 1.5, fillColor: colorFor(b), fillOpacity: 0.95};
+      const text = 'Poubelle ' + b.id + '<br>Remplissage : ' + b.fill + ' %' +
+                   '<br>Vitesse : ' + b.rate_per_day + ' % / jour<br>Etat : ' + b.status;
+      if (!markers[b.id]) {
+        markers[b.id] = L.circleMarker([b.lat, b.lon], style).addTo(map).bindPopup(text);
+      } else {
+        markers[b.id].setStyle(style).setPopupContent(text);
+      }
+    }
+  } catch (e) { console.log('Server not reachable', e); }
+}
+
+// ---------- the truck ----------
+async function loadTruck() {
+  const t = await (await fetch('/api/truck')).json();
+  document.getElementById('truckName').textContent = t.truck.name;
+  document.getElementById('truckInfo').textContent =
+    'Consommation : ' + t.truck.fuel_l_100km + ' L/100 km | Capacite : ' + t.truck.capacity_l + ' L';
+  document.getElementById('fuelPrice').value = t.fuel_price;
+  const select = document.getElementById('numTrucks');
+  for (let n = 1; n <= t.max_trucks; n++) {
+    const opt = document.createElement('option');
+    opt.value = n; opt.textContent = n + ' camion' + (n > 1 ? 's' : '');
+    select.appendChild(opt);
+  }
+}
+
+// ---------- 1. route + ideal number of trucks + gasoil ----------
+async function computeRoute() {
+  const btn = document.getElementById('btnRoute');
+  btn.disabled = true; btn.textContent = 'Calcul en cours...';
+  const choice = document.getElementById('numTrucks').value;
+  const r = await (await fetch('/api/route', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      num_trucks: choice === 'auto' ? 'auto' : parseInt(choice),
+      fuel_price: parseFloat(document.getElementById('fuelPrice').value) || 0
+    })
+  })).json();
+  btn.disabled = false; btn.textContent = '1. Calculer le meilleur trajet';
+
+  // draw the routes
+  routeLayer.clearLayers();
+  let html = '<b>' + r.chosen + '</b> poubelles a collecter sur ' + r.total_online +
+             ' = <b>' + r.ideal.garbage_l + ' L</b> de dechets<br>';
+  r.smart.routes.forEach((route, i) => {
+    const color = truckColors[i % truckColors.length];
+    L.polyline(route.path, {color: color, weight: 5, opacity: 0.8}).addTo(routeLayer);
+    route.stop_points.forEach((p, k) => {
+      L.marker(p, {icon: L.divIcon({className: '', html:
+        '<div style="background:' + color + ';color:#fff;border-radius:50%;width:18px;height:18px;' +
+        'font-size:11px;text-align:center;line-height:18px;transform:translate(10px,-22px)">' + (k + 1) + '</div>'})})
+        .addTo(routeLayer);
+    });
+    html += '<div style="color:' + color + '">Camion ' + route.truck + ' : ' + route.stops.length +
+            ' arrets, ' + route.km + ' km, ' + route.load_l + ' L</div>';
+  });
+
+  // trucks sent
+  if (r.mode === 'auto') {
+    html += '<div style="margin-top:6px">Nombre ideal : <b>' + r.trucks_sent + ' camion(s)</b></div>';
+    if (!r.ideal.enough) html += '<div style="color:#c62828">Pas assez de camions pour tout collecter.</div>';
+  } else {
+    html += '<div style="margin-top:6px">Vous envoyez <b>' + r.trucks_sent + ' camion(s)</b>' +
+            ' (ideal : ' + r.ideal.ideal + ')</div>';
+  }
+  if (r.smart.skipped.length) html += '<div style="color:#c62828">Oubliees (camions pleins) : ' + r.smart.skipped.join(', ') + '</div>';
+
+  // gasoil and money
+  html += '<hr>Trajet intelligent : <b>' + r.smart.total_km + ' km</b>, ' +
+          r.fuel_l + ' L de gasoil = <b>' + r.cost_mad + ' MAD</b>' +
+          '<br>Ancienne methode (toutes) : ' + r.old_way_km + ' km, ' +
+          r.old_fuel_l + ' L = ' + r.old_cost_mad + ' MAD' +
+          '<br>Economie : <b>' + r.saving_percent + ' %</b> (' +
+          (r.old_cost_mad - r.cost_mad).toFixed(2) + ' MAD)';
+
+  // how the ideal number was found
+  html += '<hr><div class="muted">Comment le nombre ideal est trouve : un trajet est calcule pour chaque nombre de camions.</div>' +
+          '<table><tr><th>Camions</th><th>km</th><th>Gasoil</th><th>Cout</th><th>Oubliees</th></tr>';
+  for (const row of r.ideal.rows) {
+    const best = row.trucks === r.ideal.ideal;
+    html += '<tr style="' + (best ? 'background:#e8f5e9;font-weight:600' : '') + '">' +
+            '<td>' + row.trucks + (row.used < row.trucks ? ' (' + row.used + ' util.)' : '') + '</td>' +
+            '<td>' + row.km + '</td><td>' + row.fuel_l + ' L</td><td>' + row.cost_mad + '</td>' +
+            '<td style="color:' + (row.skipped ? '#c62828' : 'inherit') + '">' + row.skipped + '</td></tr>';
+  }
+  html += '</table>';
+  if (r.offline.length) html += '<div class="muted" style="margin-top:6px">Capteurs hors ligne : ' + r.offline.join(', ') + '</div>';
+
+  html = '<div class="muted" style="margin-bottom:6px">Horloge en pause : rien ne se remplit pendant que vous regardez le trajet.</div>' + html;
+  document.getElementById('result').innerHTML = html;
+  document.getElementById('btnCollect').disabled = r.smart.routes.length === 0;
+  refresh();
+}
+
+// ---------- 2. trucks empty the poubelles ----------
+async function collect() {
+  const r = await (await fetch('/api/collect', {method: 'POST'})).json();
+  routeLayer.clearLayers();
+  document.getElementById('btnCollect').disabled = true;
+  document.getElementById('result').innerHTML = r.ok
+    ? '<b>Les camions ont vide ' + r.emptied.length + ' poubelles</b> (elles sont vertes).' +
+      '<br><span class="muted">L\'horloge reste en pause. Cliquez sur <b>Reprendre</b> pour que le temps avance ' +
+      '(1 seconde = 1 heure) : les poubelles vont se remplir a nouveau.</span>'
+    : r.message;
+  // the simulator empties them within a second: redraw the map soon
+  setTimeout(refresh, 700);
+  setTimeout(refresh, 1500);
+}
+
+// ---------- pause / reset ----------
+async function togglePause() {
+  await fetch('/api/pause', {method: 'POST'});
+  refresh();
+}
+
+async function resetCity() {
+  if (!confirm('Recommencer la ville au Jour 1 ?')) return;
+  await fetch('/api/reset', {method: 'POST'});
+  for (const id in markers) { map.removeLayer(markers[id]); delete markers[id]; }
+  routeLayer.clearLayers();
+  document.getElementById('btnCollect').disabled = true;
+  document.getElementById('result').innerHTML = '<span class="muted">Ville reinitialisee.</span>';
+  refresh();
+}
+
+loadTruck();
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>

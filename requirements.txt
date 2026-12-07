@@ -1,0 +1,4 @@
+flask
+requests
+osmnx>=2.0
+ortools
