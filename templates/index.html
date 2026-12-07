@@ -49,6 +49,20 @@
   <div class="box">
     <div><b>Camion :</b> <span id="truckName">-</span></div>
     <div id="truckInfo" class="muted" style="margin-bottom:8px"></div>
+    <div style="margin-bottom:8px">
+      <label class="muted">Lot de gestion deleguee (Casablanca)</label>
+      <select id="lotSelect"><option value="all">Toute la ville (4 lots)</option></select>
+    </div>
+    <div style="margin-bottom:8px">
+      <label class="muted">Depot des camions (sites reels Casablanca)</label>
+      <select id="depotSelect"><option value="all">Tous les depots (selon lot)</option></select>
+    </div>
+    <div style="margin-bottom:8px;font-size:13px">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+        <input id="includeLandfill" type="checkbox" checked style="width:auto;margin:0">
+        <span>Passage decharge de Mediouna (vidage)</span>
+      </label>
+    </div>
     <div class="row" style="gap:10px">
       <div style="flex:1">
         <label class="muted">Nombre de camions</label>
@@ -73,20 +87,33 @@
     <div><span style="background:#6a1b1a"></span>Deborde (100 %)</div>
     <div><span style="background:#9e9e9e"></span>Capteur hors ligne</div>
     <div><span style="background:#1d1d1d"></span>Depot des camions</div>
+    <div><span style="background:#795548"></span>Decharge de Mediouna (CEV)</div>
   </div>
+
+  <details class="box" open>
+    <summary style="cursor:pointer;font-weight:600">RGPH 2024 : 16 Arrondissements</summary>
+    <div id="arrSummary" class="muted" style="margin-top:4px">Chargement...</div>
+    <table id="arrTable" style="font-size:12px"></table>
+  </details>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-const map = L.map('map').setView([33.581, -7.627], 15);
+const map = L.map('map', {preferCanvas: true}).setView([33.568, -7.590], 12);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19, attribution: '&copy; OpenStreetMap'
 }).addTo(map);
 
 const markers = {};
-let depotMarker = null;
+let depotMarkers = [];
+let landfillMarker = null;
+let arrLayer = null;
+let fittedBounds = false;
 let routeLayer = L.layerGroup().addTo(map);
-const truckColors = ['#1d6fd1', '#8e24aa', '#ef6c00', '#00897b', '#5d4037'];
+const truckColors = [
+  '#1d6fd1', '#8e24aa', '#ef6c00', '#00897b', '#5d4037',
+  '#c2185b', '#0288d1', '#7cb342', '#fb8c00', '#546e7a'
+];
 
 function colorFor(b) {
   if (b.status === 'offline') return '#9e9e9e';
@@ -111,13 +138,24 @@ async function refresh() {
     document.getElementById('counts').textContent =
       data.bins.length + ' poubelles | ' + full + ' pleines | ' + soon + ' bientot | ' + off + ' hors ligne';
 
-    if (!depotMarker) {
-      depotMarker = L.circleMarker(data.depot, {radius: 11, color: '#000', fillColor: '#1d1d1d', fillOpacity: 1})
-        .addTo(map).bindTooltip('Depot des camions');
+    if (depotMarkers.length === 0 && data.depots) {
+      for (const d of data.depots) {
+        const m = L.circleMarker(d.coords, {radius: 9, color: '#fff', weight: 2, fillColor: '#1d1d1d', fillOpacity: 1})
+          .addTo(map)
+          .bindTooltip('<b>' + d.name + '</b><br>' + d.address + '<br><i>' + d.operator + '</i>');
+        depotMarkers.push(m);
+      }
+    }
+    if (!landfillMarker && data.landfill) {
+      landfillMarker = L.circleMarker(data.landfill.coords, {radius: 11, color: '#fff', weight: 2, fillColor: '#795548', fillOpacity: 1})
+        .addTo(map)
+        .bindTooltip('<b>' + data.landfill.name + '</b><br>' + data.landfill.address);
     }
     for (const b of data.bins) {
-      const style = {radius: 8, color: '#fff', weight: 1.5, fillColor: colorFor(b), fillOpacity: 0.95};
-      const text = 'Poubelle ' + b.id + '<br>Remplissage : ' + b.fill + ' %' +
+      const style = {radius: 5.5, color: '#fff', weight: 1, fillColor: colorFor(b), fillOpacity: 0.92};
+      const arrLine = b.arrondissement ? '<br>Arrondissement : <b>' + b.arrondissement + '</b>' : '';
+      const zoneLine = b.zone ? '<br>Zone (OSM) : ' + b.zone + (b.poi_label ? ' (' + b.poi_label + ')' : '') : '';
+      const text = 'Poubelle ' + b.id + arrLine + zoneLine + '<br>Remplissage : ' + b.fill + ' %' +
                    '<br>Vitesse : ' + b.rate_per_day + ' % / jour<br>Etat : ' + b.status;
       if (!markers[b.id]) {
         markers[b.id] = L.circleMarker([b.lat, b.lon], style).addTo(map).bindPopup(text);
@@ -125,7 +163,43 @@ async function refresh() {
         markers[b.id].setStyle(style).setPopupContent(text);
       }
     }
+    updateArrondissements();
+    if (!fittedBounds && data.bins.length > 0) {
+      const pts = data.bins.map(b => [b.lat, b.lon]);
+      if (data.depots) data.depots.forEach(d => pts.push(d.coords));
+      if (data.landfill) pts.push(data.landfill.coords);
+      map.fitBounds(pts, {padding: [25, 25]});
+      fittedBounds = true;
+    }
   } catch (e) { console.log('Server not reachable', e); }
+}
+
+// ---------- RGPH 2024 arrondissements (boundaries + live stats) ----------
+async function updateArrondissements() {
+  try {
+    const res = await (await fetch('/api/arrondissements')).json();
+    if (!arrLayer && res.geojson) {
+      arrLayer = L.geoJSON(res.geojson, {
+        interactive: false,
+        style: {color: '#455a64', weight: 1.2, dashArray: '4 4', fillColor: '#90a4ae', fillOpacity: 0.03}
+      }).addTo(map);
+      arrLayer.bringToBack();
+    }
+    if (res.stats && res.stats.length) {
+      const totalPop = res.stats.reduce((a, s) => a + s.population_2024, 0);
+      const totalTonnes = res.stats.reduce((a, s) => a + s.est_tonnes_day, 0).toFixed(0);
+      document.getElementById('arrSummary').textContent =
+        totalPop.toLocaleString('fr-FR') + ' hab. (HCP) | ~' + totalTonnes + ' t/j menager (' + res.kg_per_capita_day + ' kg/hab/j)';
+      let tbl = '<tr><th style="text-align:left">Arrond.</th><th>Pop.</th><th>Bacs</th><th>Pleines</th></tr>';
+      for (const s of res.stats) {
+        tbl += '<tr><td style="text-align:left">' + s.name.replace('Assoukhour Assawda (Roches Noires)', 'Roches Noires') + '</td>' +
+               '<td>' + Math.round(s.population_2024 / 1000) + 'k</td>' +
+               '<td>' + s.bins + '</td>' +
+               '<td style="color:' + (s.full ? '#c62828' : 'inherit') + '">' + s.full + '</td></tr>';
+      }
+      document.getElementById('arrTable').innerHTML = tbl;
+    }
+  } catch (e) {}
 }
 
 // ---------- the truck ----------
@@ -136,10 +210,30 @@ async function loadTruck() {
     'Consommation : ' + t.truck.fuel_l_100km + ' L/100 km | Capacite : ' + t.truck.capacity_l + ' L';
   document.getElementById('fuelPrice').value = t.fuel_price;
   const select = document.getElementById('numTrucks');
-  for (let n = 1; n <= t.max_trucks; n++) {
+  const choices = t.truck_choices || Array.from({length: t.max_trucks}, (_, i) => i + 1);
+  for (const n of choices) {
     const opt = document.createElement('option');
-    opt.value = n; opt.textContent = n + ' camion' + (n > 1 ? 's' : '');
+    opt.value = n;
+    opt.textContent = n + ' camion' + (n > 1 ? 's' : '') + (n === t.max_trucks ? ' (flotte Casablanca)' : '');
     select.appendChild(opt);
+  }
+  const lotSelect = document.getElementById('lotSelect');
+  if (t.lots) {
+    for (const lt of t.lots) {
+      const opt = document.createElement('option');
+      opt.value = lt.id;
+      opt.textContent = lt.name;
+      lotSelect.appendChild(opt);
+    }
+  }
+  const depotSelect = document.getElementById('depotSelect');
+  if (t.depots) {
+    for (const d of t.depots) {
+      const opt = document.createElement('option');
+      opt.value = d.id;
+      opt.textContent = d.name;
+      depotSelect.appendChild(opt);
+    }
   }
 }
 
@@ -148,10 +242,16 @@ async function computeRoute() {
   const btn = document.getElementById('btnRoute');
   btn.disabled = true; btn.textContent = 'Calcul en cours...';
   const choice = document.getElementById('numTrucks').value;
+  const depotChoice = document.getElementById('depotSelect').value;
+  const lotChoice = document.getElementById('lotSelect').value;
+  const includeLandfill = document.getElementById('includeLandfill').checked;
   const r = await (await fetch('/api/route', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
       num_trucks: choice === 'auto' ? 'auto' : parseInt(choice),
+      depot: depotChoice,
+      lot: lotChoice,
+      include_landfill: includeLandfill,
       fuel_price: parseFloat(document.getElementById('fuelPrice').value) || 0
     })
   })).json();
@@ -159,7 +259,9 @@ async function computeRoute() {
 
   // draw the routes
   routeLayer.clearLayers();
-  let html = '<b>' + r.chosen + '</b> poubelles a collecter sur ' + r.total_online +
+  let html = '<div><b>' + r.lot_name + '</b>' +
+             (r.include_landfill ? ' | Via Mediouna' : ' | Sans Mediouna') + '</div>' +
+             '<b>' + r.chosen + '</b> poubelles a collecter sur ' + r.total_online +
              ' = <b>' + r.ideal.garbage_l + ' L</b> de dechets<br>';
   r.smart.routes.forEach((route, i) => {
     const color = truckColors[i % truckColors.length];
@@ -170,8 +272,9 @@ async function computeRoute() {
         'font-size:11px;text-align:center;line-height:18px;transform:translate(10px,-22px)">' + (k + 1) + '</div>'})})
         .addTo(routeLayer);
     });
-    html += '<div style="color:' + color + '">Camion ' + route.truck + ' : ' + route.stops.length +
-            ' arrets, ' + route.km + ' km, ' + route.load_l + ' L</div>';
+    const dLabel = route.depot_name ? ' [' + route.depot_name + ']' : '';
+    html += '<div style="color:' + color + '">Camion ' + route.truck + dLabel + ' : ' + route.stops.length +
+            ' arrets, ' + route.km + ' km, ' + route.duration_min + ' min, ' + route.load_l + ' L</div>';
   });
 
   // trucks sent
@@ -203,6 +306,11 @@ async function computeRoute() {
             '<td style="color:' + (row.skipped ? '#c62828' : 'inherit') + '">' + row.skipped + '</td></tr>';
   }
   html += '</table>';
+  if (r.db_stats) {
+    html += '<div class="muted" style="margin-top:6px">SQLite : ' +
+            r.db_stats.readings_count.toLocaleString('fr-FR') + ' mesures, ' +
+            r.db_stats.learned_bins + ' bacs appris</div>';
+  }
   if (r.offline.length) html += '<div class="muted" style="margin-top:6px">Capteurs hors ligne : ' + r.offline.join(', ') + '</div>';
 
   html = '<div class="muted" style="margin-bottom:6px">Horloge en pause : rien ne se remplit pendant que vous regardez le trajet.</div>' + html;
@@ -236,6 +344,7 @@ async function resetCity() {
   if (!confirm('Recommencer la ville au Jour 1 ?')) return;
   await fetch('/api/reset', {method: 'POST'});
   for (const id in markers) { map.removeLayer(markers[id]); delete markers[id]; }
+  fittedBounds = false;
   routeLayer.clearLayers();
   document.getElementById('btnCollect').disabled = true;
   document.getElementById('result').innerHTML = '<span class="muted">Ville reinitialisee.</span>';

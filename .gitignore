@@ -6,8 +6,12 @@ __pycache__/
 .venv/
 venv/
 
-# OSMnx HTTP cache
+# SQLite persistence & OSMnx HTTP cache
 cache/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
 
 # Environment & IDE
 .env
